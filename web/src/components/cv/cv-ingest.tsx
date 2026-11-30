@@ -5,12 +5,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { noMarkdownImages } from "@/lib/markdown-options.mjs";
 import { Upload, FileText, Loader2, Check, AlertTriangle, Lock, ArrowRight, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { instrumentSerif } from "@/lib/fonts";
 import { cvStreamErrorMessage, parseCvStream, type CvSeed } from "@/lib/cv/quality";
 import { cvReadiness } from "@/lib/cv/readiness.mjs";
 import { ingestErrorMessage } from "@/lib/cv/ingest-error.mjs";
+import { cvIngestSaveBody } from "@/lib/cv-write.mjs";
+import { canReviewIngest, planIngestSave } from "@/lib/cv-ingest-base.mjs";
 import { DEFAULT_FILTERS, filtersToParams } from "@/lib/explore";
 import { CV_UPLOAD_ACCEPT, cvUploadError } from "@/lib/cv/upload.mjs";
 
@@ -39,8 +42,65 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
   const [md, setMd] = useState("");
   const [seed, setSeed] = useState<CvSeed | null>(null);
   const [err, setErr] = useState("");
+  const [showConfigLink, setShowConfigLink] = useState(false);
   const [saveErr, setSaveErr] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
+  const baseRef = useRef<{ content: string; exists: boolean } | null>(null);
+  const baseLoad = useRef<Promise<{ content: string; exists: boolean }> | null>(null);
+  const [baseReady, setBaseReady] = useState(false);
+  const [baseFailed, setBaseFailed] = useState(false);
+  const [conflict, setConflict] = useState(false);
+  const [waitingForBase, setWaitingForBase] = useState(false);
+  const loadBase = useCallback((force = false) => {
+    if (!force && baseRef.current) return Promise.resolve(baseRef.current);
+    if (!force && baseLoad.current) return baseLoad.current;
+    const run = fetch("/api/cv")
+      .then(async (r) => {
+        if (!r.ok) throw new Error("load failed");
+        const data = (await r.json()) as { content?: unknown; exists?: unknown };
+        const base = {
+          content: typeof data.content === "string" ? data.content : "",
+          exists: data.exists === true,
+        };
+        if (baseLoad.current !== run) return base;
+        baseRef.current = base;
+        setBaseReady(true);
+        setBaseFailed(false);
+        setConflict(false);
+        return base;
+      })
+      .catch((err) => {
+        if (baseLoad.current === run) {
+          baseLoad.current = null;
+          baseRef.current = null;
+          setBaseReady(false);
+          setBaseFailed(true);
+        }
+        throw err;
+      });
+    baseLoad.current = run;
+    return run;
+  }, []);
+  const enterReview = useCallback(() => {
+    if (canReviewIngest(baseRef.current)) {
+      setWaitingForBase(false);
+      setPhase("review");
+      return;
+    }
+    setWaitingForBase(true);
+    setTrace("Reading the CV already on this machine…");
+    setShowConfigLink(false);
+    setPhase("parsing");
+  }, []);
+  useEffect(() => {
+    void loadBase(false).catch(() => {});
+  }, [loadBase]);
+  useEffect(() => {
+    if (waitingForBase && baseReady && canReviewIngest(baseRef.current)) {
+      setWaitingForBase(false);
+      setPhase("review");
+    }
+  }, [waitingForBase, baseReady]);
   const requestRef = useRef<AbortController | null>(null);
   useEffect(() => () => requestRef.current?.abort(), []);
   useEffect(() => { onSavingChange?.(phase === "saving"); }, [phase, onSavingChange]);
@@ -49,6 +109,7 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
 
   // Stream the ingest, parsing markers live.
   const runStream = useCallback(async (init: RequestInit) => {
+    setShowConfigLink(false);
     setPhase("parsing");
     setTrace("Reading your CV…");
     setErr("");
@@ -62,7 +123,8 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
       const r = await fetch("/api/cv/ingest", { ...init, signal: abort.signal });
       const failure = await ingestErrorMessage(r);
       if (failure) {
-        setErr(r.status === 404 ? "needs-cli" : failure);
+        setErr(failure.message);
+        setShowConfigLink(failure.configLink === true);
         setPhase("error");
         return;
       }
@@ -98,17 +160,18 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
       }
       setMd(final.markdown);
       setSeed(final.seed);
-      setPhase("review");
+      enterReview();
     } catch (e) {
       if (abort.signal.aborted) return;
       setErr(e instanceof Error ? e.message : "stream error");
       setPhase("error");
     }
-  }, []);
+  }, [enterReview]);
 
   const ingestText = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed) {
+      setShowConfigLink(false);
       setErr("That looks empty — paste your CV instead.");
       setPhase("error");
       return;
@@ -119,7 +182,7 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
     if (!id) {
       setSeed(null);
       setMd(trimmed);
-      setPhase("review");
+      enterReview();
       return;
     }
     void runStream({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: trimmed, cliId: id }) });
@@ -128,6 +191,7 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
   const ingestFile = (file: File) => {
     const error = cvUploadError(file);
     if (error) {
+      setShowConfigLink(false);
       setErr(error);
       setPhase("error");
       return;
@@ -138,15 +202,17 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
         .text()
         .then((t) => {
           if (!t.trim()) {
+            setShowConfigLink(false);
             setErr("That file looks empty — paste your CV instead.");
             setPhase("error");
             return;
           }
           setSeed(null);
           setMd(t.trim());
-          setPhase("review");
+          enterReview();
         })
         .catch(() => {
+          setShowConfigLink(false);
           setErr("Couldn't read that file — paste your CV instead.");
           setPhase("error");
         });
@@ -167,11 +233,26 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
       return;
     }
     setSaveErr("");
+    const plan = planIngestSave(baseRef.current, { conflict });
+    if (!plan.post) {
+      setSaveErr(
+        plan.reason === "conflict"
+          ? "cv.md changed somewhere else. Load the current file, then save again if you still want to replace it."
+          : "The current CV was not read. Load it before saving.",
+      );
+      setPhase("review");
+      return;
+    }
     setPhase("saving");
     try {
-      const r = await fetch("/api/cv", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: md }) });
+      const r = await fetch("/api/cv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cvIngestSaveBody(md, plan.base)),
+      });
       if (!r.ok) {
         const d = await r.json().catch(() => ({}));
+        if (r.status === 409) setConflict(true);
         setSaveErr(d.error || "Couldn't save your CV — try again.");
         setPhase("review"); // keep the parsed CV so they don't lose it
         return;
@@ -250,35 +331,71 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
             </button>
           </div>
         </div>
-        {phase === "error" &&
-          (err === "needs-cli" ? (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[13px] text-amber-800 dark:text-amber-300">
-              <AlertTriangle className="size-3.5 shrink-0" />
-              <span>To convert a PDF, TeX or Word file, connect an AI CLI in Config. Paste or drop .md / .txt to start without one.</span>
-              <Link href="/config" className="ml-auto inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2.5 py-1 font-medium text-amber-800 transition hover:bg-amber-500/30 dark:text-amber-200">
-                Connect your AI CLI <ArrowRight className="size-3.5" />
-              </Link>
-            </div>
-          ) : (
-            <p role="alert" className="flex items-center gap-1.5 text-[13px] text-amber-800 dark:text-amber-400">
-              <AlertTriangle className="size-3.5 shrink-0" /> {err}
-            </p>
-          ))}
+        {phase === "error" && (
+          <p role="alert" className="flex flex-wrap items-center gap-1.5 text-[13px] text-amber-800 dark:text-amber-400">
+            <AlertTriangle className="size-3.5 shrink-0" /> {err}
+            {showConfigLink && <Link href="/config" className="font-medium underline">Connect your AI CLI</Link>}
+            {showConfigLink && <span>Drop a .md or .txt file to continue without a CLI.</span>}
+          </p>
+        )}
       </div>
     );
   }
+
+  const acceptCurrentFile = async () => {
+    setSaveErr("");
+    setErr("");
+    try {
+      await loadBase(true);
+    } catch {
+      const message = "The current CV could not be read. Load it again before saving.";
+      if (waitingForBase) setErr(message);
+      else setSaveErr(message);
+    }
+  };
+
+  const startOver = () => {
+    baseRef.current = null;
+    baseLoad.current = null;
+    setBaseReady(false);
+    setBaseFailed(false);
+    setConflict(false);
+    setWaitingForBase(false);
+    setMd("");
+    setSeed(null);
+    setSaveErr("");
+    setPhase("input");
+    void loadBase(true).catch(() => {});
+  };
 
   // ── PARSING (the 10s bridge) ──
   if (phase === "parsing") {
     return (
       <div className="rounded-2xl border border-border bg-surface/60 p-6 backdrop-blur-sm">
         <style>{STYLE}</style>
-        <div className="flex items-center gap-2.5">
-          <Loader2 className="size-4 animate-spin text-brand-text" />
-          <span className={`${instrumentSerif.className} text-lg text-foreground`}>{trace || "Reading your CV…"}</span>
-        </div>
-        <p role="status" className="mt-3 text-xs text-muted">Converting to Markdown with your configured AI CLI…</p>
-        {md && <div className="co-cvtrace mt-4 max-h-40 overflow-hidden rounded-lg border border-border bg-surface/40 p-3 text-[11px] text-faint">{md.slice(0, 400)}…</div>}
+        {waitingForBase && baseFailed ? (
+          <div className="space-y-3">
+            <p className="flex items-center gap-1.5 text-[13px] text-amber-800 dark:text-amber-400">
+              <AlertTriangle className="size-3.5 shrink-0" /> The current CV could not be read. Load it again before review.
+            </p>
+            <button
+              type="button"
+              onClick={() => void acceptCurrentFile()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface/50 px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-brand/40"
+            >
+              Load the current CV
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="flex items-center gap-2.5">
+              <Loader2 className="size-4 animate-spin text-brand-text" />
+              <span className={`${instrumentSerif.className} text-lg text-foreground`}>{trace || "Reading your CV…"}</span>
+            </div>
+            <p className="mt-3 text-xs text-muted">Converting to Markdown with your configured AI CLI…</p>
+            {md && <div className="co-cvtrace mt-4 max-h-40 overflow-hidden rounded-lg border border-border bg-surface/40 p-3 text-[11px] text-faint">{md.slice(0, 400)}…</div>}
+          </>
+        )}
       </div>
     );
   }
@@ -304,9 +421,20 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
       </div>
       {readiness?.hint && <p className="mb-2 text-[12px] text-amber-800 dark:text-amber-400">{readiness.hint}</p>}
       {saveErr && (
-        <p role="alert" className="mb-2 flex items-center gap-1.5 text-[12px] text-red-500">
-          <AlertTriangle className="size-3.5 shrink-0" /> {saveErr}
-        </p>
+        <div className="mb-2 space-y-2">
+          <p role="alert" className="flex items-center gap-1.5 text-[12px] text-red-500">
+            <AlertTriangle className="size-3.5 shrink-0" /> {saveErr}
+          </p>
+          {(conflict || !baseReady) && (
+            <button
+              type="button"
+              onClick={() => void acceptCurrentFile()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface/50 px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-brand/40"
+            >
+              Use the CV file as it is now
+            </button>
+          )}
+        </div>
       )}
       <div className="grid gap-3 md:grid-cols-2">
         <textarea
@@ -317,7 +445,7 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
           className="h-72 w-full resize-none rounded-lg border border-border bg-surface/40 p-3 font-mono text-[12px] leading-relaxed outline-none focus:border-brand/40"
         />
         <div className="prose prose-sm dark:prose-invert h-72 max-w-none [&_p]:whitespace-pre-line overflow-y-auto rounded-lg border border-border bg-surface/40 p-3 text-[13px]">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{md}</ReactMarkdown>
+          <ReactMarkdown remarkPlugins={[remarkGfm]} {...noMarkdownImages}>{md}</ReactMarkdown>
         </div>
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -333,18 +461,13 @@ export function CvIngest({ onSaved, onSavingChange, variant = "onboarding" }: { 
         <button
           type="button"
           disabled={phase === "saving"}
-          onClick={() => {
-            setMd("");
-            setSeed(null);
-            setSaveErr("");
-            setPhase("input");
-          }}
+          onClick={startOver}
           className="inline-flex items-center gap-1.5 text-[13px] text-muted transition hover:text-foreground"
         >
           <RotateCcw className="size-3.5" /> Start over
         </button>
         <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-faint">
-          <Lock className="size-3" /> {variant === "editor" ? "Updates cv.md and backs up the previous version" : "Saved locally to cv.md"}
+          <Lock className="size-3" /> {variant === "editor" ? "Save updates cv.md and backs up the previous version" : "Nothing is saved until you click Save."}
         </span>
       </div>
     </div>
